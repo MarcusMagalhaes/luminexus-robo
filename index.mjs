@@ -11,7 +11,7 @@
 // Nada pessoal no log (público: o repositório do robô é aberto de propósito): só ids e contagens.
 // Variáveis: SUPABASE_URL, SUPABASE_ANON_KEY, SEGREDO_WHATSAPP, CHAVE_SESSAO (64 hex), TEMPO_MAX_MIN (padrão 15).
 import { createCipheriv, createDecipheriv, randomBytes, randomInt } from 'node:crypto'
-import makeWASocket, { BufferJSON, DisconnectReason, initAuthCreds, proto, Browsers } from 'baileys'
+import makeWASocket, { BufferJSON, DisconnectReason, initAuthCreds, proto, Browsers, fetchLatestWaWebVersion } from 'baileys'
 import pino from 'pino'
 
 const { SUPABASE_URL, SUPABASE_ANON_KEY, SEGREDO_WHATSAPP, CHAVE_SESSAO } = process.env
@@ -127,6 +127,13 @@ async function sessaoDoBanco(t) {
 }
 
 // ------------------------------------------------------------------ conexão
+// versão do WhatsApp Web: a que vem no Baileys envelhece e o WhatsApp passa a recusar a conexão (405 desde 30/11/2026).
+// Pergunta a atual a cada rodada; sem resposta, fica a do Baileys.
+let VERSAO_WA = null
+async function versaoWa() {
+  try { const r = await fetchLatestWaWebVersion({ signal: AbortSignal.timeout(15_000) }); if (Array.isArray(r?.version)) VERSAO_WA = r.version } catch { /* fica a do Baileys */ }
+  log(`WhatsApp Web ${VERSAO_WA ? VERSAO_WA.join('.') : 'versão do Baileys'}`)
+}
 const STATUS = { 3: 'ENTREGUE', 4: 'LIDO', 5: 'LIDO' }   // proto.WebMessageInfo.Status: DELIVERY_ACK, READ, PLAYED
 
 /** conecta e devolve o socket aberto; refaz a conexão quando o WhatsApp pede (515 depois de parear) */
@@ -137,6 +144,7 @@ function conectar(t, sessao, { parear, numero, aoCodigo }) {
     const abrir = () => {
       const sock = makeWASocket({
         auth: sessao.state,
+        ...(VERSAO_WA ? { version: VERSAO_WA } : {}),
         logger: pino({ level: 'silent' }),
         browser: Browsers.ubuntu('Chrome'),
         markOnlineOnConnect: false,
@@ -263,7 +271,8 @@ async function enviar(t) {
 
 // ------------------------------------------------------------------ principal
 try {
-  const tarefas = (await rpc('whatsapp_robo_trabalho', { p_versao: 2 })) ?? []   // 2 = também os números dos ministérios (0238)
+  const tarefas = (await rpc('whatsapp_robo_trabalho', { p_versao: 2 })) ?? []
+  if (tarefas.length) await versaoWa()   // 2 = também os números dos ministérios (0238)
   log(`${tarefas.length} número(s) com trabalho`)
   // números em paralelo: cada um com sua conexão e seus limites (um não espera o outro)
   await Promise.all(tarefas.map(async (t) => {
