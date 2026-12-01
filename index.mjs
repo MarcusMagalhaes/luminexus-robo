@@ -1,7 +1,8 @@
 // Luminexus — robô do WhatsApp (migração 0074). Roda no GitHub Actions só quando há trabalho (o Worker do site dispara
 // o workflow) e termina sozinho: não precisa de servidor ligado.
 //   1. Pergunta ao banco o que fazer (whatsapp_robo_trabalho): PAREAR (gera o código para digitar no celular) ou ENVIAR.
-//   2. Abre a sessão do número da igreja (chaves do Baileys guardadas no banco, criptografadas com CHAVE_SESSAO).
+//   2. Abre a sessão do número (da igreja ou de um ministério, 0238; chaves do Baileys guardadas no banco, criptografadas
+//      com CHAVE_SESSAO). Cada número é um canal: sessão, fila, limites e aquecimento próprios.
 //   3. ENVIAR: pega uma mensagem por vez (whatsapp_proximo — o banco aplica horário, limites e aquecimento), confere se o
 //      número tem WhatsApp, mostra "digitando…", envia (com imagem, quando a fila traz uma: 0205), marca o resultado e
 //      espera um intervalo aleatório. Para no fim
@@ -39,7 +40,10 @@ async function rpc(fn, args) {
   const t = await r.text()
   return t ? JSON.parse(t) : null
 }
-const estado = (igreja, p) => rpc('whatsapp_robo_estado', { p_igreja: igreja, p }).catch((e) => log('estado:', e.message))
+// t = tarefa de whatsapp_robo_trabalho: canal_id identifica o número (igreja_id fica para o banco achar a igreja)
+const alvo = (t) => ({ p_igreja: t.igreja_id, p_canal: t.canal_id })
+const nome = (t) => `igreja ${t.igreja_id} canal ${t.canal_id}`
+const estado = (t, p) => rpc('whatsapp_robo_estado', { ...alvo(t), p }).catch((e) => log('estado:', e.message))
 
 // imagem da mensagem (0205): link assinado do Storage gerado pela tela. Só imagem de verdade (pelos primeiros bytes),
 // até 5 MB; WebP/GIF/HEIC viram JPEG (o WhatsApp mostra WebP como figurinha). Falhou ou venceu: null = vai só o texto.
@@ -74,12 +78,12 @@ function decifrar(txt) {
 }
 
 /** estado de autenticação do Baileys em memória, carregado do banco e gravado aos poucos (só o que mudou) */
-async function sessaoDoBanco(igreja) {
+async function sessaoDoBanco(t) {
   // {chave: valor cifrado} num JSON só (0076): a sessão passa de 1.000 chaves (mapa de contatos)
-  const salvas = (await rpc('whatsapp_sessao_ler', { p_igreja: igreja })) ?? {}
+  const salvas = (await rpc('whatsapp_sessao_ler', alvo(t))) ?? {}
   const mem = new Map()
   for (const [chave, valor] of Object.entries(salvas)) { try { mem.set(chave, decifrar(valor)) } catch { log('sessão: chave ilegível descartada') } }
-  log(`igreja ${igreja}: sessão com ${mem.size} chave(s)`)
+  log(`${nome(t)}: sessão com ${mem.size} chave(s)`)
   const creds = mem.get('creds') ?? initAuthCreds()
   const sujas = new Map()   // chave -> valor cifrado | null (apagar)
   let gravando = Promise.resolve(), timer = null
@@ -88,7 +92,7 @@ async function sessaoDoBanco(igreja) {
     timer = null
     if (!sujas.size) return gravando
     const itens = Object.fromEntries(sujas); sujas.clear()
-    gravando = gravando.then(() => rpc('whatsapp_sessao_gravar', { p_igreja: igreja, p_itens: itens })).catch((e) => {
+    gravando = gravando.then(() => rpc('whatsapp_sessao_gravar', { ...alvo(t), p_itens: itens })).catch((e) => {
       log('sessão: falha ao gravar, tenta de novo', e.message)
       for (const [k, v] of Object.entries(itens)) if (!sujas.has(k)) sujas.set(k, v)
     })
@@ -126,7 +130,7 @@ async function sessaoDoBanco(igreja) {
 const STATUS = { 3: 'ENTREGUE', 4: 'LIDO', 5: 'LIDO' }   // proto.WebMessageInfo.Status: DELIVERY_ACK, READ, PLAYED
 
 /** conecta e devolve o socket aberto; refaz a conexão quando o WhatsApp pede (515 depois de parear) */
-function conectar(igreja, sessao, { parear, numero, aoCodigo }) {
+function conectar(t, sessao, { parear, numero, aoCodigo }) {
   const enviadas = new Map()   // id -> mensagem (o celular pode pedir reenvio para decifrar)
   return new Promise((resolve, reject) => {
     let codigoPedido = false, encerrado = false
@@ -147,7 +151,7 @@ function conectar(igreja, sessao, { parear, numero, aoCodigo }) {
       sock.ev.on('messages.update', (lista) => {
         for (const { key, update } of lista) {
           const st = STATUS[update?.status]
-          if (key?.fromMe && st) rpc('whatsapp_recibo', { p_igreja: igreja, p_mensagem_id: key.id, p_status: st }).catch(() => {})
+          if (key?.fromMe && st) rpc('whatsapp_recibo', { ...alvo(t), p_mensagem_id: key.id, p_status: st }).catch(() => {})
         }
       })
       sock.ev.on('connection.update', async (u) => {
@@ -169,54 +173,54 @@ function conectar(igreja, sessao, { parear, numero, aoCodigo }) {
 }
 
 // ------------------------------------------------------------------ tarefas
-async function parearIgreja(t) {
-  const sessao = await sessaoDoBanco(t.igreja_id)
-  await estado(t.igreja_id, { rodando_seg: 300 })
-  log(`igreja ${t.igreja_id}: pareando`)
+async function parear(t) {
+  const sessao = await sessaoDoBanco(t)
+  await estado(t, { rodando_seg: 300 })
+  log(`${nome(t)}: pareando`)
   try {
     const sock = await Promise.race([
-      conectar(t.igreja_id, sessao, {
+      conectar(t, sessao, {
         parear: true, numero: t.numero,
-        aoCodigo: (codigo) => { log(`igreja ${t.igreja_id}: código gerado`); estado(t.igreja_id, { codigo, rodando_seg: 300 }) },
+        aoCodigo: (codigo) => { log(`${nome(t)}: código gerado`); estado(t, { codigo, rodando_seg: 300 }) },
       }),
       dormir(Math.min(4 * 60_000, restante())).then(() => { throw new Error('o código não foi digitado a tempo') }),
     ])
     await dormir(8000)   // deixa o WhatsApp terminar de mandar as chaves iniciais
     await sessao.descarregar()
     const numero = (sock.user?.id ?? '').split(/[:@]/)[0] || t.numero
-    await estado(t.igreja_id, { situacao: 'CONECTADO', numero, aviso: null, rodando_seg: 0 })
-    log(`igreja ${t.igreja_id}: conectado`)
+    await estado(t, { situacao: 'CONECTADO', numero, aviso: null, rodando_seg: 0 })
+    log(`${nome(t)}: conectado`)
     sock.end(undefined)
   } catch (e) {
     await sessao.descarregar().catch(() => {})
-    await estado(t.igreja_id, { situacao: 'DESCONECTADO', aviso: `Pareamento não concluído: ${e.message}. Peça um código novo.`, rodando_seg: 0 })
-    log(`igreja ${t.igreja_id}: pareamento falhou: ${e.message}`)
+    await estado(t, { situacao: 'DESCONECTADO', aviso: `Pareamento não concluído: ${e.message}. Peça um código novo.`, rodando_seg: 0 })
+    log(`${nome(t)}: pareamento falhou: ${e.message}`)
   }
 }
 
-async function enviarIgreja(t) {
-  const sessao = await sessaoDoBanco(t.igreja_id)
-  if (sessao.novo) { await estado(t.igreja_id, { situacao: 'DESCONECTADO', aviso: 'Sessão não encontrada: conecte o número de novo.', rodando_seg: 0 }); return }
-  await estado(t.igreja_id, { rodando_seg: 120 })
+async function enviar(t) {
+  const sessao = await sessaoDoBanco(t)
+  if (sessao.novo) { await estado(t, { situacao: 'DESCONECTADO', aviso: 'Sessão não encontrada: conecte o número de novo.', rodando_seg: 0 }); return }
+  await estado(t, { rodando_seg: 120 })
   let sock
   try {
-    sock = await Promise.race([conectar(t.igreja_id, sessao, {}), dormir(90_000).then(() => { throw new Error('tempo esgotado ao conectar') })])
+    sock = await Promise.race([conectar(t, sessao, {}), dormir(90_000).then(() => { throw new Error('tempo esgotado ao conectar') })])
   } catch (e) {
     await sessao.descarregar().catch(() => {})
     if (e.codigo === DisconnectReason.loggedOut) {
-      await estado(t.igreja_id, { situacao: 'DESCONECTADO', aviso: 'O celular desconectou este aparelho (WhatsApp › Dispositivos conectados). Conecte de novo.', rodando_seg: 0 })
+      await estado(t, { situacao: 'DESCONECTADO', aviso: 'O celular desconectou este aparelho (WhatsApp › Dispositivos conectados). Conecte de novo.', rodando_seg: 0 })
     } else {
-      await estado(t.igreja_id, { aviso: `Não conectou: ${e.message}`, rodando_seg: 0 })
+      await estado(t, { aviso: `Não conectou: ${e.message}`, rodando_seg: 0 })
     }
-    log(`igreja ${t.igreja_id}: não conectou: ${e.message}`)
+    log(`${nome(t)}: não conectou: ${e.message}`)
     return
   }
-  log(`igreja ${t.igreja_id}: conectado, lote de até ${t.lote}`)
+  log(`${nome(t)}: conectado, lote de até ${t.lote}`)
   await dormir(5000)   // recibos atrasados e notificações chegam logo ao conectar
   let n = 0
   while (n < t.lote && restante() > 3 * 60_000 && !sock.caiu) {
-    await estado(t.igreja_id, { rodando_seg: 180 })
-    const [m] = (await rpc('whatsapp_proximo', { p_igreja: t.igreja_id })) ?? []
+    await estado(t, { rodando_seg: 180 })
+    const [m] = (await rpc('whatsapp_proximo', alvo(t))) ?? []
     if (!m) break
     try {
       const [conta] = (await sock.onWhatsApp(m.telefone)) ?? []
@@ -252,19 +256,19 @@ async function enviarIgreja(t) {
   }
   await dormir(15_000)   // tempo para as confirmações de entrega das últimas
   await sessao.descarregar()
-  await estado(t.igreja_id, { rodando_seg: 0, ...(sock.caiu === DisconnectReason.loggedOut ? { situacao: 'DESCONECTADO', aviso: 'O celular desconectou este aparelho. Conecte de novo.' } : {}) })
-  log(`igreja ${t.igreja_id}: ${n} enviada(s) neste lote`)
+  await estado(t, { rodando_seg: 0, ...(sock.caiu === DisconnectReason.loggedOut ? { situacao: 'DESCONECTADO', aviso: 'O celular desconectou este aparelho. Conecte de novo.' } : {}) })
+  log(`${nome(t)}: ${n} enviada(s) neste lote`)
   try { sock.end(undefined) } catch { /* já fechado */ }
 }
 
 // ------------------------------------------------------------------ principal
 try {
-  const tarefas = (await rpc('whatsapp_robo_trabalho', {})) ?? []
-  log(`${tarefas.length} igreja(s) com trabalho`)
-  // igrejas em paralelo: cada uma com seu número, sua conexão e seus limites (uma não espera a outra)
+  const tarefas = (await rpc('whatsapp_robo_trabalho', { p_versao: 2 })) ?? []   // 2 = também os números dos ministérios (0238)
+  log(`${tarefas.length} número(s) com trabalho`)
+  // números em paralelo: cada um com sua conexão e seus limites (um não espera o outro)
   await Promise.all(tarefas.map(async (t) => {
-    try { await (t.modo === 'PAREAR' ? parearIgreja(t) : enviarIgreja(t)) }
-    catch (e) { log(`igreja ${t.igreja_id}: erro: ${e.message}`); await estado(t.igreja_id, { rodando_seg: 0 }) }
+    try { await (t.modo === 'PAREAR' ? parear(t) : enviar(t)) }
+    catch (e) { log(`${nome(t)}: erro: ${e.message}`); await estado(t, { rodando_seg: 0 }) }
   }))
 } catch (e) {
   log('erro:', e.message); process.exitCode = 1
