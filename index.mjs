@@ -224,6 +224,7 @@ async function enviar(t) {
     return
   }
   log(`${nome(t)}: conectado, lote de até ${t.lote}`)
+  await estado(t, { conectou: true })   // apaga o aviso "Não conectou: …" de rodadas anteriores (0239)
   await dormir(5000)   // recibos atrasados e notificações chegam logo ao conectar
   let n = 0
   while (n < t.lote && restante() > 3 * 60_000 && !sock.caiu) {
