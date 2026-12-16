@@ -170,13 +170,15 @@ function conectar(t, sessao, { parear, numero, aoCodigo, ouvir }) {
             const ts = Number(m?.messageTimestamp)
             if (ts) { const min = Math.round((Date.now() / 1000 - ts) / 60); visto.idadeMin = Math.min(visto.idadeMin ?? min, min); visto.idadeMax = Math.max(visto.idadeMax ?? min, min) }
             visto.tipos[type] = (visto.tipos[type] ?? 0) + 1
+            visto.ultima = Date.now()
             capturar(ouvir, capturados, m)
           }
         })
         // Só o grupo do plano é aberto. O WhatsApp manda a este aparelho cópia de TUDO que chega ao número (todos os grupos e
         // conversas); num número pessoal são milhares por dia, e decifrar tudo atrasava as reações/votos do plano em dias
         // (16/12/2026). O resto é confirmado ao servidor (ack, como o WhatsApp Web) e descartado sem decifrar nem guardar.
-        // Recibos e avisos (receipt/notification) seguem normais; mensagens do próprio número também (chaves, sincronia).
+        // Recibos e avisos (receipt/notification) seguem normais. Do próprio número só as internas (category "peer": chaves,
+        // sincronia); o que a pessoa manda pelo celular a outras conversas também vem para cá e é descartado.
         const doBaileys = sock.ws.listeners('CB:message')
         sock.ws.removeAllListeners('CB:message')
         sock.ws.on('CB:message', (node) => {
@@ -188,11 +190,12 @@ function conectar(t, sessao, { parear, numero, aoCodigo, ouvir }) {
             const tp = node.attrs.type ?? '?'
             bruto.tipos[tp] = (bruto.tipos[tp] ?? 0) + 1
             if (node.attrs.offline != null) bruto.offline++
-          } else if (!eu.ids.includes(semAparelho(de))) {
+          } else if (!(eu.ids.includes(semAparelho(de)) && node.attrs.category === 'peer')) {
             bruto.descartadas++
             sock.sendNode(buildAckStanza(node, undefined, sock.authState.creds.me?.id)).catch(() => {})
             return
           }
+          bruto.ultimaAberta = Date.now()
           for (const f of doBaileys) f(node)
         })
         // reação chega também por aqui (em algumas versões do Baileys só por aqui)
@@ -417,7 +420,8 @@ async function enviar(t) {
       await sock.sendNode({ tag: 'ib', attrs: {}, content: [{ tag: 'offline_batch', attrs: { count: '100' } }] }).catch(() => {})
       lotes++
     }
-    await dormir(3000)
+    // as abertas são decifradas uma a uma depois de chegar: espera acabar (5 s sem nada novo, no máximo 60 s)
+    for (let i = 0; i < 60 && Date.now() - Math.max(bruto.ultimaAberta ?? 0, visto.ultima ?? 0) < 5000; i++) await dormir(1000)
     log(`${nome(t)}: fila guardada: ${lotes} lote(s) a mais pedido(s); chegou ao fim: ${sock.pendentesLidos ? 'sim' : 'não'}`)
   }
   const grupos = await sincronizarGrupos(t, sock)
