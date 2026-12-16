@@ -381,6 +381,28 @@ async function gravarCapturas(t, sock) {
       `(${bruto.offline} guardadas enquanto desligado; tipos ${JSON.stringify(bruto.tipos)})`)
 }
 
+/** quem está no grupo do plano conta como leitor (0258): manda os membros (lid e telefone), sem o próprio número; o banco
+ *  cria os leitores novos, marca quem saiu e tira o retrato do total do dia. Log só com contagens. */
+async function membrosDoPlano(t, sock, ouvir) {
+  for (const jid of ouvir) {
+    try {
+      const meta = await sock.groupMetadata(jid)
+      const membros = []
+      for (const p of meta?.participants ?? []) {
+        const ids = [p.id, p.jid, p.lid, p.phoneNumber].map(semAparelho).filter(Boolean)
+        if (ids.some((x) => eu.ids.includes(x))) continue
+        const lid = ids.find((j) => j.endsWith('@lid')) ?? null
+        let pn = ids.find((j) => j.endsWith('@s.whatsapp.net')) ?? null
+        if (!pn && lid) pn = semAparelho(await Promise.resolve(sock.signalRepository?.lidMapping?.getPNForLID?.(lid)).catch(() => null)) || null
+        if (pn && eu.ids.includes(pn)) continue
+        membros.push({ lid, telefone: soNumero(pn) })
+      }
+      const r = await rpc('plano_leitura_membros_grupo', { ...alvo(t), p_membros: membros })
+      log(`${nome(t)}: plano de leitura: ${membros.length} membro(s) no grupo; ${r?.novos ?? 0} leitor(es) novo(s), ${r?.sairam ?? 0} saíram`)
+    } catch (e) { log(`${nome(t)}: membros do grupo do plano não lidos: ${e?.message ?? e}`) }
+  }
+}
+
 async function enviar(t) {
   const sessao = await sessaoDoBanco(t)
   if (sessao.novo) { await estado(t, { situacao: 'DESCONECTADO', aviso: 'Sessão não encontrada: conecte o número de novo.', rodando_seg: 0 }); return }
@@ -427,6 +449,7 @@ async function enviar(t) {
     // as abertas são decifradas uma a uma depois de chegar: espera acabar (5 s sem nada novo, no máximo 60 s)
     for (let i = 0; i < 60 && Date.now() - Math.max(bruto.ultimaAberta ?? 0, visto.ultima ?? 0) < 5000; i++) await dormir(1000)
     log(`${nome(t)}: fila guardada: ${lotes} lote(s) a mais pedido(s); chegou ao fim: ${sock.pendentesLidos ? 'sim' : 'não'}`)
+    await membrosDoPlano(t, sock, ouvir)
   }
   const grupos = await sincronizarGrupos(t, sock)
   let n = 0
