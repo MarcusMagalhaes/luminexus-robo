@@ -84,8 +84,20 @@ function decifrar(txt) {
 
 /** estado de autenticação do Baileys em memória, carregado do banco e gravado aos poucos (só o que mudou) */
 async function sessaoDoBanco(t) {
-  // {chave: valor cifrado} num JSON só (0076): a sessão passa de 1.000 chaves (mapa de contatos)
-  const salvas = (await rpc('whatsapp_sessao_ler', alvo(t))) ?? {}
+  // {chave: valor cifrado} em páginas de 1.000 chaves pela ordem da chave (0259): a sessão passou de 14 mil chaves e o JSON
+  // único (0076) estourava o tempo do banco; sem a 0259 (erro), lê do jeito antigo
+  let salvas = {}
+  try {
+    for (let depois = '', i = 0; i < 200; i++) {
+      const r = await rpc('whatsapp_sessao_ler_parte', { ...alvo(t), p_depois: depois, p_limite: 1000 })
+      Object.assign(salvas, r?.itens ?? {})
+      if (!r?.ultima) break
+      depois = r.ultima
+    }
+  } catch (e) {
+    log(`sessão: leitura em partes falhou (${e?.message ?? e}); lendo de uma vez`)
+    salvas = (await rpc('whatsapp_sessao_ler', alvo(t))) ?? {}
+  }
   const mem = new Map()
   for (const [chave, valor] of Object.entries(salvas)) { try { mem.set(chave, decifrar(valor)) } catch { log('sessão: chave ilegível descartada') } }
   log(`${nome(t)}: sessão com ${mem.size} chave(s)`)
