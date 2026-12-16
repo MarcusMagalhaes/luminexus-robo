@@ -8,6 +8,8 @@
 //      espera um intervalo aleatório. Para no fim
 //      do lote; o próximo lote só começa depois da pausa (o Worker cuida disso). Recibos (entregue/lida) que chegarem
 //      enquanto estiver conectado, inclusive atrasados de rodadas anteriores, vão para whatsapp_recibo.
+//   4. Grupo de informativos (0243): quando a tela pede, grava a lista dos grupos em que o número está; mensagem para
+//      grupo (jid @g.us) não passa pela conferência "tem WhatsApp", só confere se o número está no grupo e pode mandar.
 // Nada pessoal no log (público: o repositório do robô é aberto de propósito): só ids e contagens.
 // Variáveis: SUPABASE_URL, SUPABASE_ANON_KEY, SEGREDO_WHATSAPP, CHAVE_SESSAO (64 hex), TEMPO_MAX_MIN (padrão 15).
 import { createCipheriv, createDecipheriv, randomBytes, randomInt } from 'node:crypto'
@@ -206,6 +208,30 @@ async function parear(t) {
   }
 }
 
+// ------------------------------------------------------------------ grupo de informativos (0243)
+const semAparelho = (j) => (j ?? '').replace(/:\d+(?=@)/, '')
+/** o número conectado é administrador do grupo? (participante pode vir como telefone ou como lid) */
+function souAdmin(sock, g) {
+  const eu = new Set([semAparelho(sock.user?.id), semAparelho(sock.user?.lid)].filter(Boolean))
+  return (g.participants ?? []).some((p) => p.admin && [p.id, p.jid, p.lid, p.phoneNumber].some((x) => eu.has(semAparelho(x))))
+}
+/** quando a tela pede (ou uma vez por dia, enquanto algum grupo recebe): grava os grupos em que o número está.
+ *  Devolve o mapa jid -> dados do grupo para conferir antes de mandar. Nada do grupo vai para o log. */
+async function sincronizarGrupos(t, sock) {
+  const mapa = new Map()
+  try {
+    if (!(await rpc('whatsapp_grupos_pedido', alvo(t)))) return mapa
+    const todos = await sock.groupFetchAllParticipating()
+    for (const g of Object.values(todos ?? {})) mapa.set(g.id, g)
+    const lista = [...mapa.values()].map((g) => ({
+      jid: g.id, nome: g.subject ?? '', so_admins: !!g.announce, sou_admin: souAdmin(sock, g), participantes: g.participants?.length ?? null,
+    }))
+    const n = await rpc('whatsapp_grupos_gravar', { ...alvo(t), p_grupos: lista })
+    log(`${nome(t)}: ${n} grupo(s) gravado(s)`)
+  } catch (e) { log(`${nome(t)}: grupos não lidos: ${e?.message ?? e}`) }
+  return mapa
+}
+
 async function enviar(t) {
   const sessao = await sessaoDoBanco(t)
   if (sessao.novo) { await estado(t, { situacao: 'DESCONECTADO', aviso: 'Sessão não encontrada: conecte o número de novo.', rodando_seg: 0 }); return }
@@ -226,14 +252,25 @@ async function enviar(t) {
   log(`${nome(t)}: conectado, lote de até ${t.lote}`)
   await estado(t, { conectou: true })   // apaga o aviso "Não conectou: …" de rodadas anteriores (0239)
   await dormir(5000)   // recibos atrasados e notificações chegam logo ao conectar
+  const grupos = await sincronizarGrupos(t, sock)
   let n = 0
   while (n < t.lote && restante() > 3 * 60_000 && !sock.caiu) {
     await estado(t, { rodando_seg: 180 })
     const [m] = (await rpc('whatsapp_proximo', alvo(t))) ?? []
     if (!m) break
     try {
-      const [conta] = (await sock.onWhatsApp(m.telefone)) ?? []
-      if (!conta?.exists) { await rpc('whatsapp_marcar', { p_id: m.id, p_resultado: 'SEM_WHATSAPP' }); log(`#${m.id} sem WhatsApp`); continue }
+      let conta
+      if (m.telefone.endsWith('@g.us')) {
+        // grupo de informativos (0243): confere se o número ainda está no grupo e se pode mandar
+        const g = grupos.get(m.telefone) ?? await sock.groupMetadata(m.telefone).catch(() => null)
+        const problema = !g ? 'o número da igreja não está no grupo (inclua o número e busque os grupos de novo)'
+          : g.announce && !souAdmin(sock, g) ? 'no grupo só administradores mandam: torne o número da igreja administrador' : null
+        if (problema) { await rpc('whatsapp_marcar', { p_id: m.id, p_resultado: 'FALHA', p_erro: problema }); log(`#${m.id} grupo indisponível`); continue }
+        conta = { jid: m.telefone }
+      } else {
+        ;[conta] = (await sock.onWhatsApp(m.telefone)) ?? []
+        if (!conta?.exists) { await rpc('whatsapp_marcar', { p_id: m.id, p_resultado: 'SEM_WHATSAPP' }); log(`#${m.id} sem WhatsApp`); continue }
+      }
       // "digitando…" por alguns segundos, como uma pessoa
       await sock.presenceSubscribe(conta.jid).catch(() => {})
       await sock.sendPresenceUpdate('composing', conta.jid).catch(() => {})
