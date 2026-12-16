@@ -16,7 +16,7 @@
 // Nada pessoal no log (público: o repositório do robô é aberto de propósito): só ids e contagens.
 // Variáveis: SUPABASE_URL, SUPABASE_ANON_KEY, SEGREDO_WHATSAPP, CHAVE_SESSAO (64 hex), TEMPO_MAX_MIN (padrão 15).
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomInt } from 'node:crypto'
-import makeWASocket, { BufferJSON, DisconnectReason, initAuthCreds, proto, Browsers, fetchLatestWaWebVersion, normalizeMessageContent, decryptPollVote } from 'baileys'
+import makeWASocket, { BufferJSON, DisconnectReason, initAuthCreds, proto, Browsers, fetchLatestWaWebVersion, normalizeMessageContent, decryptPollVote, S_WHATSAPP_NET, getBinaryNodeChild } from 'baileys'
 import pino from 'pino'
 
 const { SUPABASE_URL, SUPABASE_ANON_KEY, SEGREDO_WHATSAPP, CHAVE_SESSAO } = process.env
@@ -167,6 +167,8 @@ function conectar(t, sessao, { parear, numero, aoCodigo, ouvir }) {
         sock.ev.on('messages.upsert', ({ messages, type }) => {
           for (const m of messages ?? []) {
             if (m?.key?.remoteJid?.endsWith('@g.us')) visto.qualquerGrupo++
+            const ts = Number(m?.messageTimestamp)
+            if (ts) { const min = Math.round((Date.now() / 1000 - ts) / 60); visto.idadeMin = Math.min(visto.idadeMin ?? min, min); visto.idadeMax = Math.max(visto.idadeMax ?? min, min) }
             visto.tipos[type] = (visto.tipos[type] ?? 0) + 1
             capturar(ouvir, capturados, m)
           }
@@ -357,6 +359,7 @@ async function gravarCapturas(t, sock) {
       `${visto.texto} texto, ${visto.outro} outra, ${visto.deMim} do próprio número, ${visto.semConteudo} sem conteúdo, ${visto.cifrada} não decifrada); ` +
       `${visto.qualquerGrupo} de qualquer grupo; tipos ${JSON.stringify(visto.tipos)}; votos ${visto.voto} (${visto.votoSemEnquete} de enquete desconhecida, ` +
       `${visto.votoNaoDecifrado} não decifrado(s); ${enquetes.size} enquete(s) conhecida(s))`)
+  log(`${nome(t)}: idade do que chegou: ${visto.idadeMin ?? '-'} a ${visto.idadeMax ?? '-'} min; fim da fila guardada: ${sock.pendentesLidos ? 'sim' : 'não'}`)
   log(`${nome(t)}: do servidor (antes de decifrar): ${bruto.total} mensagem(ns), ${bruto.grupos} de grupos, ${bruto.plano} do grupo do plano ` +
       `(${bruto.offline} guardadas enquanto desligado; tipos ${JSON.stringify(bruto.tipos)})`)
 }
@@ -386,6 +389,10 @@ async function enviar(t) {
     return
   }
   log(`${nome(t)}: conectado, lote de até ${t.lote}`)
+  try {   // diagnóstico: sem pre-keys no servidor, quem manda não consegue cifrar para este aparelho
+    const r = await sock.query({ tag: 'iq', attrs: { id: sock.generateMessageTag(), xmlns: 'encrypt', type: 'get', to: S_WHATSAPP_NET }, content: [{ tag: 'count', attrs: {} }] })
+    log(`${nome(t)}: pre-keys no servidor: ${getBinaryNodeChild(r, 'count')?.attrs?.value ?? '?'}`)
+  } catch (e) { log(`${nome(t)}: pre-keys no servidor: não consultado (${e.message})`) }
   await estado(t, { conectou: true })   // apaga o aviso "Não conectou: …" de rodadas anteriores (0239)
   await dormir(5000)   // recibos atrasados e notificações chegam logo ao conectar
   if (ouvir.size) {    // plano de leitura: espera chegarem as mensagens que ficaram no WhatsApp enquanto o robô estava desligado
