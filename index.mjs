@@ -15,8 +15,8 @@
 //      e, no fim, manda tudo de uma vez ao banco, que decide quem leu qual dia. Texto cortado em 80 letras e não guardado.
 // Nada pessoal no log (público: o repositório do robô é aberto de propósito): só ids e contagens.
 // Variáveis: SUPABASE_URL, SUPABASE_ANON_KEY, SEGREDO_WHATSAPP, CHAVE_SESSAO (64 hex), TEMPO_MAX_MIN (padrão 15).
-import { createCipheriv, createDecipheriv, randomBytes, randomInt } from 'node:crypto'
-import makeWASocket, { BufferJSON, DisconnectReason, initAuthCreds, proto, Browsers, fetchLatestWaWebVersion, normalizeMessageContent } from 'baileys'
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomInt } from 'node:crypto'
+import makeWASocket, { BufferJSON, DisconnectReason, initAuthCreds, proto, Browsers, fetchLatestWaWebVersion, normalizeMessageContent, decryptPollVote } from 'baileys'
 import pino from 'pino'
 
 const { SUPABASE_URL, SUPABASE_ANON_KEY, SEGREDO_WHATSAPP, CHAVE_SESSAO } = process.env
@@ -270,7 +270,13 @@ async function sincronizarGrupos(t, sock) {
 // ------------------------------------------------------------------ plano de leitura (0248)
 const soNumero = (j) => (j?.endsWith('@s.whatsapp.net') ? semAparelho(j).split('@')[0] : null)
 /** contagem do que chegou do grupo do plano, para o log (só números) */
-const visto = { total: 0, grupo: 0, semConteudo: 0, cifrada: 0, reacao: 0, reacaoEvento: 0, texto: 0, outro: 0, deMim: 0, qualquerGrupo: 0, tipos: {} }
+const visto = { total: 0, grupo: 0, semConteudo: 0, cifrada: 0, reacao: 0, reacaoEvento: 0, texto: 0, outro: 0, deMim: 0, qualquerGrupo: 0, tipos: {},
+  voto: 0, votoSemEnquete: 0, votoNaoDecifrado: 0 }
+/** enquetes "Leu?" do plano (0253): id da mensagem -> { segredo (messageSecret), li (sha256 da opção que marca como lido) } */
+const enquetes = new Map()
+/** jids do próprio número (telefone e lid), para decifrar o voto: o WhatsApp usa o do criador da enquete */
+const eu = { ids: [] }
+const sha256 = (t) => createHash('sha256').update(t).digest('hex')
 /** o mesmo, mas do que veio do servidor antes de decifrar (nó "message"); tipos = text/reaction/media… */
 const bruto = { total: 0, grupos: 0, plano: 0, offline: 0, tipos: {} }
 /** guarda a reação ou a mensagem curta de um grupo do plano (nada vai para o log) */
@@ -283,6 +289,7 @@ function capturar(ouvir, capturados, m, origem) {
   const c = normalizeMessageContent(m.message)
   if (!c) { visto.semConteudo++; if (m.messageStubType === proto.WebMessageInfo.StubType.CIPHERTEXT) visto.cifrada++; return }
   if (c.reactionMessage) visto[origem === 'evento' ? 'reacaoEvento' : 'reacao']++
+  else if (c.pollUpdateMessage) visto.voto++
   else if (c.conversation ?? c.extendedTextMessage?.text) visto.texto++
   else visto.outro++
   const jids = [k.participant, k.participantAlt].filter(Boolean).map(semAparelho)
@@ -292,6 +299,24 @@ function capturar(ouvir, capturados, m, origem) {
     em: Number(m.messageTimestamp) || null,
   }
   if (!base.autor) return
+  if (c.pollUpdateMessage) {   // voto na enquete "Leu?" (0253): "✅ Li" marca; a outra opção ou tirar o voto desmarca
+    const pu = c.pollUpdateMessage
+    const id = pu.pollCreationMessageKey?.id
+    const e = enquetes.get(id)
+    if (!e || !pu.vote) { visto.votoSemEnquete++; return }
+    let voto = null
+    for (const criador of eu.ids) {
+      for (const votante of jids) {
+        try { voto = decryptPollVote(pu.vote, { pollEncKey: e.segredo, pollCreatorJid: criador, pollMsgId: id, voterJid: votante }); break } catch { /* outro jid */ }
+      }
+      if (voto) break
+    }
+    if (!voto) { visto.votoNaoDecifrado++; return }
+    const li = (voto.selectedOptions ?? []).some((o) => Buffer.from(o).toString('hex') === e.li)
+    capturados.set(`${id}:${base.autor}`, { ...base, tipo: 'REACAO', alvo: id, emoji: li ? '✅' : '',
+      em: pu.senderTimestampMs ? Math.floor(Number(pu.senderTimestampMs) / 1000) : base.em })
+    return
+  }
   if (c.reactionMessage) {
     const r = c.reactionMessage
     capturados.set(origem === 'evento' ? `${r.key?.id}:${base.autor}` : k.id, { ...base, tipo: 'REACAO', alvo: r.key?.id ?? null, emoji: r.text ?? '',
@@ -330,7 +355,8 @@ async function gravarCapturas(t, sock) {
   log(`${nome(t)}: plano de leitura: ${eventos.length} evento(s), ${marcadas} marcada(s), ${desmarcadas} desmarcada(s), ${ignoradas} ignorada(s)`)
   log(`${nome(t)}: chegou ao robô: ${visto.total} mensagem(ns), ${visto.grupo} do grupo do plano (${visto.reacao} reação, ${visto.reacaoEvento} reação por evento, ` +
       `${visto.texto} texto, ${visto.outro} outra, ${visto.deMim} do próprio número, ${visto.semConteudo} sem conteúdo, ${visto.cifrada} não decifrada); ` +
-      `${visto.qualquerGrupo} de qualquer grupo; tipos ${JSON.stringify(visto.tipos)}`)
+      `${visto.qualquerGrupo} de qualquer grupo; tipos ${JSON.stringify(visto.tipos)}; votos ${visto.voto} (${visto.votoSemEnquete} de enquete desconhecida, ` +
+      `${visto.votoNaoDecifrado} não decifrado(s); ${enquetes.size} enquete(s) conhecida(s))`)
   log(`${nome(t)}: do servidor (antes de decifrar): ${bruto.total} mensagem(ns), ${bruto.grupos} de grupos, ${bruto.plano} do grupo do plano ` +
       `(${bruto.offline} guardadas enquanto desligado; tipos ${JSON.stringify(bruto.tipos)})`)
 }
@@ -340,6 +366,12 @@ async function enviar(t) {
   if (sessao.novo) { await estado(t, { situacao: 'DESCONECTADO', aviso: 'Sessão não encontrada: conecte o número de novo.', rodando_seg: 0 }); return }
   await estado(t, { rodando_seg: 120 })
   const ouvir = new Set((await rpc('plano_leitura_capturar', { ...alvo(t), p_eventos: [], p_fim: false }).catch(() => null))?.grupos ?? [])
+  if (ouvir.size) {
+    for (const e of (await rpc('plano_leitura_enquetes', alvo(t)).catch(() => null)) ?? []) {
+      if (e?.id && e?.segredo && e?.li) enquetes.set(e.id, { segredo: Buffer.from(e.segredo, 'base64'), li: sha256(e.li) })
+    }
+  }
+  eu.ids = [sessao.state.creds.me?.id, sessao.state.creds.me?.lid].filter(Boolean).map(semAparelho)
   let sock
   try {
     sock = await Promise.race([conectar(t, sessao, { ouvir }), dormir(90_000).then(() => { throw new Error('tempo esgotado ao conectar') })])
@@ -387,7 +419,16 @@ async function enviar(t) {
       const img = m.imagem_url ? await baixarImagem(m.imagem_url) : null
       if (m.imagem_url && !img) log(`#${m.id} imagem não baixou: vai só o texto`)
       let r
-      if (img && m.texto.length <= LEGENDA_MAX) {
+      if (m.enquete?.nome && m.enquete?.opcoes?.length >= 2) {
+        // enquete "Leu?" do plano de leitura (0253): guarda o segredo para decifrar os votos nas próximas rodadas
+        r = await sock.sendMessage(conta.jid, { poll: { name: m.enquete.nome, values: m.enquete.opcoes, selectableCount: 1 } })
+        const segredo = r?.message?.messageContextInfo?.messageSecret
+        if (r?.key?.id && segredo) {
+          enquetes.set(r.key.id, { segredo: Buffer.from(segredo), li: sha256(m.enquete.opcoes[0]) })
+          await rpc('whatsapp_enquete_gravar', { ...alvo(t), p_id: m.id, p_chave: Buffer.from(segredo).toString('base64') })
+            .catch((e) => log(`#${m.id} segredo da enquete não gravado: ${e.message}`))
+        }
+      } else if (img && m.texto.length <= LEGENDA_MAX) {
         r = await sock.sendMessage(conta.jid, { image: img.imagem, mimetype: img.tipo, caption: m.texto })
       } else {
         if (img) {
