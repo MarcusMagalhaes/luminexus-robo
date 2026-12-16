@@ -16,7 +16,7 @@
 // Nada pessoal no log (público: o repositório do robô é aberto de propósito): só ids e contagens.
 // Variáveis: SUPABASE_URL, SUPABASE_ANON_KEY, SEGREDO_WHATSAPP, CHAVE_SESSAO (64 hex), TEMPO_MAX_MIN (padrão 15).
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomInt } from 'node:crypto'
-import makeWASocket, { BufferJSON, DisconnectReason, initAuthCreds, proto, Browsers, fetchLatestWaWebVersion, normalizeMessageContent, decryptPollVote, S_WHATSAPP_NET, getBinaryNodeChild } from 'baileys'
+import makeWASocket, { BufferJSON, DisconnectReason, initAuthCreds, proto, Browsers, fetchLatestWaWebVersion, normalizeMessageContent, decryptPollVote, S_WHATSAPP_NET, getBinaryNodeChild, buildAckStanza } from 'baileys'
 import pino from 'pino'
 
 const { SUPABASE_URL, SUPABASE_ANON_KEY, SEGREDO_WHATSAPP, CHAVE_SESSAO } = process.env
@@ -173,7 +173,12 @@ function conectar(t, sessao, { parear, numero, aoCodigo, ouvir }) {
             capturar(ouvir, capturados, m)
           }
         })
-        // diagnóstico (só contagens): o que o servidor entregou ANTES de decifrar; separa "não chegou" de "não decifrou"
+        // Só o grupo do plano é aberto. O WhatsApp manda a este aparelho cópia de TUDO que chega ao número (todos os grupos e
+        // conversas); num número pessoal são milhares por dia, e decifrar tudo atrasava as reações/votos do plano em dias
+        // (16/12/2026). O resto é confirmado ao servidor (ack, como o WhatsApp Web) e descartado sem decifrar nem guardar.
+        // Recibos e avisos (receipt/notification) seguem normais; mensagens do próprio número também (chaves, sincronia).
+        const doBaileys = sock.ws.listeners('CB:message')
+        sock.ws.removeAllListeners('CB:message')
         sock.ws.on('CB:message', (node) => {
           const de = node?.attrs?.from ?? ''
           bruto.total++
@@ -183,7 +188,12 @@ function conectar(t, sessao, { parear, numero, aoCodigo, ouvir }) {
             const tp = node.attrs.type ?? '?'
             bruto.tipos[tp] = (bruto.tipos[tp] ?? 0) + 1
             if (node.attrs.offline != null) bruto.offline++
+          } else if (!eu.ids.includes(semAparelho(de))) {
+            bruto.descartadas++
+            sock.sendNode(buildAckStanza(node, undefined, sock.authState.creds.me?.id)).catch(() => {})
+            return
           }
+          for (const f of doBaileys) f(node)
         })
         // reação chega também por aqui (em algumas versões do Baileys só por aqui)
         sock.ev.on('messages.reaction', (lista) => {
@@ -280,7 +290,7 @@ const enquetes = new Map()
 const eu = { ids: [] }
 const sha256 = (t) => createHash('sha256').update(t).digest('hex')
 /** o mesmo, mas do que veio do servidor antes de decifrar (nó "message"); tipos = text/reaction/media… */
-const bruto = { total: 0, grupos: 0, plano: 0, offline: 0, tipos: {} }
+const bruto = { total: 0, grupos: 0, plano: 0, offline: 0, descartadas: 0, tipos: {} }
 /** guarda a reação ou a mensagem curta de um grupo do plano (nada vai para o log) */
 function capturar(ouvir, capturados, m, origem) {
   const k = m?.key
@@ -360,7 +370,7 @@ async function gravarCapturas(t, sock) {
       `${visto.qualquerGrupo} de qualquer grupo; tipos ${JSON.stringify(visto.tipos)}; votos ${visto.voto} (${visto.votoSemEnquete} de enquete desconhecida, ` +
       `${visto.votoNaoDecifrado} não decifrado(s); ${enquetes.size} enquete(s) conhecida(s))`)
   log(`${nome(t)}: idade do que chegou: ${visto.idadeMin ?? '-'} a ${visto.idadeMax ?? '-'} min; fim da fila guardada: ${sock.pendentesLidos ? 'sim' : 'não'}`)
-  log(`${nome(t)}: do servidor (antes de decifrar): ${bruto.total} mensagem(ns), ${bruto.grupos} de grupos, ${bruto.plano} do grupo do plano ` +
+  log(`${nome(t)}: do servidor (antes de decifrar): ${bruto.total} mensagem(ns), ${bruto.descartadas} descartada(s) sem abrir, ${bruto.grupos} de grupos, ${bruto.plano} do grupo do plano ` +
       `(${bruto.offline} guardadas enquanto desligado; tipos ${JSON.stringify(bruto.tipos)})`)
 }
 
