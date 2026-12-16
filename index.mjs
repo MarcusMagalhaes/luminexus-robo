@@ -389,15 +389,26 @@ async function enviar(t) {
     return
   }
   log(`${nome(t)}: conectado, lote de até ${t.lote}`)
-  try {   // diagnóstico: sem pre-keys no servidor, quem manda não consegue cifrar para este aparelho
+  try {   // sem pre-keys no servidor, quem manda pela primeira vez não consegue cifrar para este aparelho: repõe quando baixas
     const r = await sock.query({ tag: 'iq', attrs: { id: sock.generateMessageTag(), xmlns: 'encrypt', type: 'get', to: S_WHATSAPP_NET }, content: [{ tag: 'count', attrs: {} }] })
-    log(`${nome(t)}: pre-keys no servidor: ${getBinaryNodeChild(r, 'count')?.attrs?.value ?? '?'}`)
-  } catch (e) { log(`${nome(t)}: pre-keys no servidor: não consultado (${e.message})`) }
+    const n = Number(getBinaryNodeChild(r, 'count')?.attrs?.value)
+    if (Number.isFinite(n) && n < 50) { await sock.uploadPreKeys(200); log(`${nome(t)}: pre-keys no servidor: ${n}, repostas 200`) }
+  } catch (e) { log(`${nome(t)}: pre-keys não conferidas (${e.message})`) }
   await estado(t, { conectou: true })   // apaga o aviso "Não conectou: …" de rodadas anteriores (0239)
   await dormir(5000)   // recibos atrasados e notificações chegam logo ao conectar
   if (ouvir.size) {    // plano de leitura: espera chegarem as mensagens que ficaram no WhatsApp enquanto o robô estava desligado
-    for (let i = 0; i < 30 && !sock.pendentesLidos && !sock.caiu; i++) await dormir(1000)
+    // O Baileys pede só o primeiro lote (100) dessa fila; o WhatsApp Web pede o próximo até o servidor dizer que acabou. Sem isso,
+    // num número que está em muitos grupos a fila cresce mais que os lotes e as reações/votos de hoje nunca chegam (16/12/2026).
+    const ate = Date.now() + 180_000
+    let lotes = 0
+    while (!sock.pendentesLidos && !sock.caiu && Date.now() < ate && restante() > 5 * 60_000) {
+      await dormir(2000)
+      if (sock.pendentesLidos) break
+      await sock.sendNode({ tag: 'ib', attrs: {}, content: [{ tag: 'offline_batch', attrs: { count: '100' } }] }).catch(() => {})
+      lotes++
+    }
     await dormir(3000)
+    log(`${nome(t)}: fila guardada: ${lotes} lote(s) a mais pedido(s); chegou ao fim: ${sock.pendentesLidos ? 'sim' : 'não'}`)
   }
   const grupos = await sincronizarGrupos(t, sock)
   let n = 0
