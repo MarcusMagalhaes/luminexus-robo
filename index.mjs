@@ -164,7 +164,25 @@ function conectar(t, sessao, { parear, numero, aoCodigo, ouvir }) {
       sock.capturados = capturados
       sock.ev.on('creds.update', sessao.salvarCreds)
       if (ouvir?.size) {
-        sock.ev.on('messages.upsert', ({ messages }) => { for (const m of messages ?? []) capturar(ouvir, capturados, m) })
+        sock.ev.on('messages.upsert', ({ messages, type }) => {
+          for (const m of messages ?? []) {
+            if (m?.key?.remoteJid?.endsWith('@g.us')) visto.qualquerGrupo++
+            visto.tipos[type] = (visto.tipos[type] ?? 0) + 1
+            capturar(ouvir, capturados, m)
+          }
+        })
+        // diagnóstico (só contagens): o que o servidor entregou ANTES de decifrar; separa "não chegou" de "não decifrou"
+        sock.ws.on('CB:message', (node) => {
+          const de = node?.attrs?.from ?? ''
+          bruto.total++
+          if (de.endsWith('@g.us')) bruto.grupos++
+          if (ouvir.has(de)) {
+            bruto.plano++
+            const tp = node.attrs.type ?? '?'
+            bruto.tipos[tp] = (bruto.tipos[tp] ?? 0) + 1
+            if (node.attrs.offline != null) bruto.offline++
+          }
+        })
         // reação chega também por aqui (em algumas versões do Baileys só por aqui)
         sock.ev.on('messages.reaction', (lista) => {
           for (const { key, reaction } of lista ?? []) {
@@ -252,7 +270,9 @@ async function sincronizarGrupos(t, sock) {
 // ------------------------------------------------------------------ plano de leitura (0248)
 const soNumero = (j) => (j?.endsWith('@s.whatsapp.net') ? semAparelho(j).split('@')[0] : null)
 /** contagem do que chegou do grupo do plano, para o log (só números) */
-const visto = { total: 0, grupo: 0, semConteudo: 0, cifrada: 0, reacao: 0, reacaoEvento: 0, texto: 0, outro: 0, deMim: 0 }
+const visto = { total: 0, grupo: 0, semConteudo: 0, cifrada: 0, reacao: 0, reacaoEvento: 0, texto: 0, outro: 0, deMim: 0, qualquerGrupo: 0, tipos: {} }
+/** o mesmo, mas do que veio do servidor antes de decifrar (nó "message"); tipos = text/reaction/media… */
+const bruto = { total: 0, grupos: 0, plano: 0, offline: 0, tipos: {} }
 /** guarda a reação ou a mensagem curta de um grupo do plano (nada vai para o log) */
 function capturar(ouvir, capturados, m, origem) {
   const k = m?.key
@@ -309,7 +329,10 @@ async function gravarCapturas(t, sock) {
   }
   log(`${nome(t)}: plano de leitura: ${eventos.length} evento(s), ${marcadas} marcada(s), ${desmarcadas} desmarcada(s), ${ignoradas} ignorada(s)`)
   log(`${nome(t)}: chegou ao robô: ${visto.total} mensagem(ns), ${visto.grupo} do grupo do plano (${visto.reacao} reação, ${visto.reacaoEvento} reação por evento, ` +
-      `${visto.texto} texto, ${visto.outro} outra, ${visto.deMim} do próprio número, ${visto.semConteudo} sem conteúdo, ${visto.cifrada} não decifrada)`)
+      `${visto.texto} texto, ${visto.outro} outra, ${visto.deMim} do próprio número, ${visto.semConteudo} sem conteúdo, ${visto.cifrada} não decifrada); ` +
+      `${visto.qualquerGrupo} de qualquer grupo; tipos ${JSON.stringify(visto.tipos)}`)
+  log(`${nome(t)}: do servidor (antes de decifrar): ${bruto.total} mensagem(ns), ${bruto.grupos} de grupos, ${bruto.plano} do grupo do plano ` +
+      `(${bruto.offline} guardadas enquanto desligado; tipos ${JSON.stringify(bruto.tipos)})`)
 }
 
 async function enviar(t) {
