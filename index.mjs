@@ -10,10 +10,13 @@
 //      enquanto estiver conectado, inclusive atrasados de rodadas anteriores, vão para whatsapp_recibo.
 //   4. Grupo de informativos (0243): quando a tela pede, grava a lista dos grupos em que o número está; mensagem para
 //      grupo (jid @g.us) não passa pela conferência "tem WhatsApp", só confere se o número está no grupo e pode mandar.
+//   5. Plano de leitura (0248): antes de conectar pergunta quais grupos ouvir (plano_leitura_capturar); enquanto conectado
+//      junta as reações e as mensagens curtas desses grupos (as que ficaram esperando no WhatsApp chegam logo ao conectar)
+//      e, no fim, manda tudo de uma vez ao banco, que decide quem leu qual dia. Texto cortado em 80 letras e não guardado.
 // Nada pessoal no log (público: o repositório do robô é aberto de propósito): só ids e contagens.
 // Variáveis: SUPABASE_URL, SUPABASE_ANON_KEY, SEGREDO_WHATSAPP, CHAVE_SESSAO (64 hex), TEMPO_MAX_MIN (padrão 15).
 import { createCipheriv, createDecipheriv, randomBytes, randomInt } from 'node:crypto'
-import makeWASocket, { BufferJSON, DisconnectReason, initAuthCreds, proto, Browsers, fetchLatestWaWebVersion } from 'baileys'
+import makeWASocket, { BufferJSON, DisconnectReason, initAuthCreds, proto, Browsers, fetchLatestWaWebVersion, normalizeMessageContent } from 'baileys'
 import pino from 'pino'
 
 const { SUPABASE_URL, SUPABASE_ANON_KEY, SEGREDO_WHATSAPP, CHAVE_SESSAO } = process.env
@@ -139,8 +142,9 @@ async function versaoWa() {
 const STATUS = { 3: 'ENTREGUE', 4: 'LIDO', 5: 'LIDO' }   // proto.WebMessageInfo.Status: DELIVERY_ACK, READ, PLAYED
 
 /** conecta e devolve o socket aberto; refaz a conexão quando o WhatsApp pede (515 depois de parear) */
-function conectar(t, sessao, { parear, numero, aoCodigo }) {
+function conectar(t, sessao, { parear, numero, aoCodigo, ouvir }) {
   const enviadas = new Map()   // id -> mensagem (o celular pode pedir reenvio para decifrar)
+  const capturados = new Map() // id da mensagem -> evento do plano de leitura
   return new Promise((resolve, reject) => {
     let codigoPedido = false, encerrado = false
     const abrir = () => {
@@ -157,7 +161,9 @@ function conectar(t, sessao, { parear, numero, aoCodigo }) {
         getMessage: async (key) => enviadas.get(key.id),
       })
       sock.enviadas = enviadas
+      sock.capturados = capturados
       sock.ev.on('creds.update', sessao.salvarCreds)
+      if (ouvir?.size) sock.ev.on('messages.upsert', ({ messages }) => { for (const m of messages ?? []) capturar(ouvir, capturados, m) })
       sock.ev.on('messages.update', (lista) => {
         for (const { key, update } of lista) {
           const st = STATUS[update?.status]
@@ -169,6 +175,7 @@ function conectar(t, sessao, { parear, numero, aoCodigo }) {
           codigoPedido = true
           try { aoCodigo(await sock.requestPairingCode(numero)) } catch (e) { reject(e) }
         }
+        if (u.receivedPendingNotifications) sock.pendentesLidos = true
         if (u.connection === 'open') { encerrado = true; resolve(sock) }
         if (u.connection === 'close') {
           const cod = u.lastDisconnect?.error?.output?.statusCode
@@ -232,13 +239,67 @@ async function sincronizarGrupos(t, sock) {
   return mapa
 }
 
+// ------------------------------------------------------------------ plano de leitura (0248)
+const soNumero = (j) => (j?.endsWith('@s.whatsapp.net') ? semAparelho(j).split('@')[0] : null)
+/** guarda a reação ou a mensagem curta de um grupo do plano (nada vai para o log) */
+function capturar(ouvir, capturados, m) {
+  const k = m?.key
+  if (!k?.id || k.fromMe || !ouvir.has(k.remoteJid)) return
+  const c = normalizeMessageContent(m.message)
+  if (!c) return
+  const jids = [k.participant, k.participantAlt].filter(Boolean).map(semAparelho)
+  const base = {
+    grupo: k.remoteJid, autor: jids.find((j) => j.endsWith('@lid')) ?? jids[0] ?? null,
+    telefone: soNumero(jids.find((j) => j.endsWith('@s.whatsapp.net'))), nome: (m.pushName ?? '').slice(0, 80) || null,
+    em: Number(m.messageTimestamp) || null,
+  }
+  if (!base.autor) return
+  if (c.reactionMessage) {
+    const r = c.reactionMessage
+    capturados.set(k.id, { ...base, tipo: 'REACAO', alvo: r.key?.id ?? null, emoji: r.text ?? '',
+      em: r.senderTimestampMs ? Math.floor(Number(r.senderTimestampMs) / 1000) : base.em })
+    return
+  }
+  const texto = c.conversation ?? c.extendedTextMessage?.text
+  if (!texto) return
+  capturados.set(k.id, { ...base, tipo: 'TEXTO', texto: texto.slice(0, 80), alvo: c.extendedTextMessage?.contextInfo?.stanzaId ?? null })
+}
+/** completa o telefone de quem veio só com o id do WhatsApp (lid) e manda tudo ao banco; fim = registra a captura */
+async function gravarCapturas(t, sock) {
+  const eventos = [...sock.capturados.values()].sort((a, b) => (a.em ?? 0) - (b.em ?? 0))
+  sock.capturados.clear()
+  const semFone = eventos.filter((e) => !e.telefone && e.autor?.endsWith('@lid'))
+  if (semFone.length) {
+    const mapa = new Map()
+    for (const g of new Set(semFone.map((e) => e.grupo))) {
+      const meta = await sock.groupMetadata(g).catch(() => null)
+      for (const p of meta?.participants ?? []) {
+        const lid = [p.id, p.lid].map(semAparelho).find((j) => j?.endsWith('@lid'))
+        const pn = [p.phoneNumber, p.jid, p.id].map(semAparelho).find((j) => j?.endsWith('@s.whatsapp.net'))
+        if (lid && pn) mapa.set(lid, soNumero(pn))
+      }
+    }
+    for (const e of semFone) {
+      e.telefone = mapa.get(e.autor) ?? soNumero(semAparelho(await Promise.resolve(sock.signalRepository?.lidMapping?.getPNForLID?.(e.autor)).catch(() => null)))
+    }
+  }
+  let marcadas = 0, desmarcadas = 0, ignoradas = 0
+  for (let i = 0; i === 0 || i < eventos.length; i += 500) {
+    const lote = eventos.slice(i, i + 500)
+    const r = await rpc('plano_leitura_capturar', { ...alvo(t), p_eventos: lote, p_fim: i + 500 >= eventos.length })
+    marcadas += r?.marcadas ?? 0; desmarcadas += r?.desmarcadas ?? 0; ignoradas += r?.ignoradas ?? 0
+  }
+  log(`${nome(t)}: plano de leitura: ${eventos.length} evento(s), ${marcadas} marcada(s), ${desmarcadas} desmarcada(s), ${ignoradas} ignorada(s)`)
+}
+
 async function enviar(t) {
   const sessao = await sessaoDoBanco(t)
   if (sessao.novo) { await estado(t, { situacao: 'DESCONECTADO', aviso: 'Sessão não encontrada: conecte o número de novo.', rodando_seg: 0 }); return }
   await estado(t, { rodando_seg: 120 })
+  const ouvir = new Set((await rpc('plano_leitura_capturar', { ...alvo(t), p_eventos: [], p_fim: false }).catch(() => null))?.grupos ?? [])
   let sock
   try {
-    sock = await Promise.race([conectar(t, sessao, {}), dormir(90_000).then(() => { throw new Error('tempo esgotado ao conectar') })])
+    sock = await Promise.race([conectar(t, sessao, { ouvir }), dormir(90_000).then(() => { throw new Error('tempo esgotado ao conectar') })])
   } catch (e) {
     await sessao.descarregar().catch(() => {})
     if (e.codigo === DisconnectReason.loggedOut) {
@@ -252,6 +313,10 @@ async function enviar(t) {
   log(`${nome(t)}: conectado, lote de até ${t.lote}`)
   await estado(t, { conectou: true })   // apaga o aviso "Não conectou: …" de rodadas anteriores (0239)
   await dormir(5000)   // recibos atrasados e notificações chegam logo ao conectar
+  if (ouvir.size) {    // plano de leitura: espera chegarem as mensagens que ficaram no WhatsApp enquanto o robô estava desligado
+    for (let i = 0; i < 30 && !sock.pendentesLidos && !sock.caiu; i++) await dormir(1000)
+    await dormir(3000)
+  }
   const grupos = await sincronizarGrupos(t, sock)
   let n = 0
   while (n < t.lote && restante() > 3 * 60_000 && !sock.caiu) {
@@ -301,6 +366,7 @@ async function enviar(t) {
     if (n < t.lote) await dormir(randomInt(t.intervalo_min * 1000, t.intervalo_max * 1000 + 1))
   }
   await dormir(15_000)   // tempo para as confirmações de entrega das últimas
+  if (ouvir.size) await gravarCapturas(t, sock).catch((e) => log(`${nome(t)}: plano de leitura não gravado: ${e?.message ?? e}`))
   await sessao.descarregar()
   await estado(t, { rodando_seg: 0, ...(sock.caiu === DisconnectReason.loggedOut ? { situacao: 'DESCONECTADO', aviso: 'O celular desconectou este aparelho. Conecte de novo.' } : {}) })
   log(`${nome(t)}: ${n} enviada(s) neste lote`)
