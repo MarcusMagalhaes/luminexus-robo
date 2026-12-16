@@ -300,14 +300,18 @@ function capturar(ouvir, capturados, m, origem) {
   visto.total++
   if (!k?.id || !ouvir.has(k.remoteJid)) return
   visto.grupo++
-  if (k.fromMe) { visto.deMim++; return }
+  if (k.fromMe) visto.deMim++
   const c = normalizeMessageContent(m.message)
   if (!c) { visto.semConteudo++; if (m.messageStubType === proto.WebMessageInfo.StubType.CIPHERTEXT) visto.cifrada++; return }
+  // do próprio número só conta voto ou reação feitos no celular (o robô não vota nem reage): é a pessoa dona do número
+  // (na TIBB o número da igreja é o pessoal do Marcus, 16/12/2026). Texto do próprio número é a própria mensagem do plano.
+  if (k.fromMe && !(c.pollUpdateMessage || c.reactionMessage)) return
   if (c.reactionMessage) visto[origem === 'evento' ? 'reacaoEvento' : 'reacao']++
   else if (c.pollUpdateMessage) visto.voto++
   else if (c.conversation ?? c.extendedTextMessage?.text) visto.texto++
   else visto.outro++
   const jids = [k.participant, k.participantAlt].filter(Boolean).map(semAparelho)
+  if (k.fromMe) for (const j of eu.ids) if (!jids.includes(j)) jids.push(j)
   const base = {
     grupo: k.remoteJid, autor: jids.find((j) => j.endsWith('@lid')) ?? jids[0] ?? null,
     telefone: soNumero(jids.find((j) => j.endsWith('@s.whatsapp.net'))), nome: (m.pushName ?? '').slice(0, 80) || null,
