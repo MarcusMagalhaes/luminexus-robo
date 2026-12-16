@@ -163,7 +163,17 @@ function conectar(t, sessao, { parear, numero, aoCodigo, ouvir }) {
       sock.enviadas = enviadas
       sock.capturados = capturados
       sock.ev.on('creds.update', sessao.salvarCreds)
-      if (ouvir?.size) sock.ev.on('messages.upsert', ({ messages }) => { for (const m of messages ?? []) capturar(ouvir, capturados, m) })
+      if (ouvir?.size) {
+        sock.ev.on('messages.upsert', ({ messages }) => { for (const m of messages ?? []) capturar(ouvir, capturados, m) })
+        // reação chega também por aqui (em algumas versões do Baileys só por aqui)
+        sock.ev.on('messages.reaction', (lista) => {
+          for (const { key, reaction } of lista ?? []) {
+            if (!reaction?.key?.id) continue
+            capturar(ouvir, capturados, { key: reaction.key, message: { reactionMessage: { key, text: reaction.text ?? '', senderTimestampMs: reaction.senderTimestampMs } },
+              messageTimestamp: reaction.senderTimestampMs ? Math.floor(Number(reaction.senderTimestampMs) / 1000) : null }, 'evento')
+          }
+        })
+      }
       sock.ev.on('messages.update', (lista) => {
         for (const { key, update } of lista) {
           const st = STATUS[update?.status]
@@ -241,12 +251,20 @@ async function sincronizarGrupos(t, sock) {
 
 // ------------------------------------------------------------------ plano de leitura (0248)
 const soNumero = (j) => (j?.endsWith('@s.whatsapp.net') ? semAparelho(j).split('@')[0] : null)
+/** contagem do que chegou do grupo do plano, para o log (só números) */
+const visto = { total: 0, grupo: 0, semConteudo: 0, cifrada: 0, reacao: 0, reacaoEvento: 0, texto: 0, outro: 0, deMim: 0 }
 /** guarda a reação ou a mensagem curta de um grupo do plano (nada vai para o log) */
-function capturar(ouvir, capturados, m) {
+function capturar(ouvir, capturados, m, origem) {
   const k = m?.key
-  if (!k?.id || k.fromMe || !ouvir.has(k.remoteJid)) return
+  visto.total++
+  if (!k?.id || !ouvir.has(k.remoteJid)) return
+  visto.grupo++
+  if (k.fromMe) { visto.deMim++; return }
   const c = normalizeMessageContent(m.message)
-  if (!c) return
+  if (!c) { visto.semConteudo++; if (m.messageStubType === proto.WebMessageInfo.StubType.CIPHERTEXT) visto.cifrada++; return }
+  if (c.reactionMessage) visto[origem === 'evento' ? 'reacaoEvento' : 'reacao']++
+  else if (c.conversation ?? c.extendedTextMessage?.text) visto.texto++
+  else visto.outro++
   const jids = [k.participant, k.participantAlt].filter(Boolean).map(semAparelho)
   const base = {
     grupo: k.remoteJid, autor: jids.find((j) => j.endsWith('@lid')) ?? jids[0] ?? null,
@@ -256,7 +274,7 @@ function capturar(ouvir, capturados, m) {
   if (!base.autor) return
   if (c.reactionMessage) {
     const r = c.reactionMessage
-    capturados.set(k.id, { ...base, tipo: 'REACAO', alvo: r.key?.id ?? null, emoji: r.text ?? '',
+    capturados.set(origem === 'evento' ? `${r.key?.id}:${base.autor}` : k.id, { ...base, tipo: 'REACAO', alvo: r.key?.id ?? null, emoji: r.text ?? '',
       em: r.senderTimestampMs ? Math.floor(Number(r.senderTimestampMs) / 1000) : base.em })
     return
   }
@@ -290,6 +308,8 @@ async function gravarCapturas(t, sock) {
     marcadas += r?.marcadas ?? 0; desmarcadas += r?.desmarcadas ?? 0; ignoradas += r?.ignoradas ?? 0
   }
   log(`${nome(t)}: plano de leitura: ${eventos.length} evento(s), ${marcadas} marcada(s), ${desmarcadas} desmarcada(s), ${ignoradas} ignorada(s)`)
+  log(`${nome(t)}: chegou ao robô: ${visto.total} mensagem(ns), ${visto.grupo} do grupo do plano (${visto.reacao} reação, ${visto.reacaoEvento} reação por evento, ` +
+      `${visto.texto} texto, ${visto.outro} outra, ${visto.deMim} do próprio número, ${visto.semConteudo} sem conteúdo, ${visto.cifrada} não decifrada)`)
 }
 
 async function enviar(t) {
